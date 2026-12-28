@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "appsec-agent-service"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local agent-facing HTTP and MCP service around claude-appsec-eval and pysecbot, with a negligible demo price schedule."
 readme = "README.md"
 authors = [{ name = "Jaymari Chua" }]

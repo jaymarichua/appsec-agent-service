@@ -23,7 +23,7 @@ from pysecbot.memory.session import Session
 from pysecbot.runtime import turn
 
 SERVICE_NAME = "appsec-agent-service"
-SERVICE_VERSION = "0.1.0"
+SERVICE_VERSION = "0.2.0"
 MAX_DIFF_CHARS = 200_000
 MAX_TEXT_CHARS = 20_000
 SESSION_TTL_SECONDS = 3600
