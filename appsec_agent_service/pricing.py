@@ -82,6 +82,8 @@ class Pricing:
         free_per_day: int = FREE_CALLS_PER_CALLER_PER_DAY,
         ledger_path: Path | None = None,
         verifier: SettlementVerifier | None = None,
+        state: Any | None = None,
+        prepaid: Any | None = None,
     ) -> None:
         if mode not in MODES:
             raise ValueError("mode must be 'free', 'quote', or 'payment'")
@@ -90,11 +92,19 @@ class Pricing:
         self.free_per_day = free_per_day
         self.ledger_path = Path(ledger_path) if ledger_path else None
         self.verifier = verifier
+        self.state = state
+        self.prepaid = prepaid if (prepaid is not None and state is not None) else None
         self._secret = secrets.token_bytes(32)
+        if state is not None:
+            saved = state.get_meta("receipt_secret")
+            if saved:
+                self._secret = bytes.fromhex(saved)
+            else:
+                state.set_meta("receipt_secret", self._secret.hex())
         self._used: dict[tuple[str, str], int] = {}
         self._spent_receipts: set[str] = set()
         self._quotes: dict[str, dict[str, Any]] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.totals = {
             "calls": 0,
             "free_calls": 0,
@@ -105,12 +115,16 @@ class Pricing:
             "quoted_usd": 0.0,
             "collected_usd": 0.0,
         }
+        if state is not None:
+            for k, v in state.totals_load().items():
+                if k in self.totals:
+                    self.totals[k] = v if isinstance(self.totals[k], float) else int(v)
 
     def price_of(self, tool: str) -> float:
         return float(self.prices.get(tool, 0.0))
 
     def settlement_available(self) -> bool:
-        return self.verifier is not None
+        return self.verifier is not None or self.prepaid is not None
 
     def schedule(self) -> dict[str, Any]:
         return {
@@ -120,7 +134,8 @@ class Pricing:
             "free_calls_per_caller_per_day": self.free_per_day,
             "settlement": (
                 f"verifier {self.verifier.name}" if self.verifier is not None
-                else ("none. Local demo receipts only; no payment is taken." if self.mode != "payment" else SETTLEMENT_NONE)
+                else ("Stripe prepaid credit. Callers buy credit through Stripe Checkout; each paid call debits its price from that credit." if self.prepaid is not None
+                else ("none. Local demo receipts only; no payment is taken." if self.mode != "payment" else SETTLEMENT_NONE))
             ),
             "settlement_available": self.settlement_available(),
             "collected_usd": self.totals["collected_usd"],
@@ -139,26 +154,40 @@ class Pricing:
         price = self.price_of(tool)
         with self._lock:
             key = (caller, self._day())
-            used = self._used.get(key, 0)
+            used = self._used_count(caller, key[1])
             remaining = max(self.free_per_day - used, 0)
             if self.mode == "free" or price <= 0 or remaining > 0:
                 if self.mode != "free" and price > 0:
-                    self._used[key] = used + 1
+                    self._set_used(caller, key[1], used + 1)
                     remaining -= 1
+                elif self.mode == "free":
+                    self._used[key] = used + 1
                 return PriceDecision(0.0 if self.mode == "free" else price, max(remaining, 0), False)
             return PriceDecision(price, 0, True)
+
+    def _used_count(self, caller: str, day: str) -> int:
+        if self.state is not None:
+            return self.state.allowance_used(caller, day)
+        return self._used.get((caller, day), 0)
+
+    def _set_used(self, caller: str, day: str, used: int) -> None:
+        if self.state is not None:
+            self.state.allowance_set(caller, day, used)
+        else:
+            self._used[(caller, day)] = used
 
     def release_free(self, caller: str, tool: str) -> None:
         if self.mode == "free" or self.price_of(tool) <= 0:
             return
         with self._lock:
-            key = (caller, self._day())
-            if self._used.get(key, 0) > 0:
-                self._used[key] -= 1
+            day = self._day()
+            used = self._used_count(caller, day)
+            if used > 0:
+                self._set_used(caller, day, used - 1)
 
     def free_remaining(self, caller: str) -> int:
         with self._lock:
-            used = self._used.get((caller, self._day()), 0)
+            used = self._used_count(caller, self._day())
         return max(self.free_per_day - used, 0)
 
     # ---------------------------------------------------------- demo receipts
@@ -194,6 +223,8 @@ class Pricing:
         if not hmac.compare_digest(sig, want):
             return False
         with self._lock:
+            if self.state is not None:
+                return self.state.receipt_spend(receipt, time.time())
             if receipt in self._spent_receipts:
                 return False
             self._spent_receipts.add(receipt)
@@ -210,9 +241,14 @@ class Pricing:
         now = int(time.time())
         price = self.price_of(tool)
         with self._lock:
-            for q in self._quotes.values():
-                if q["caller"] == caller and q["tool"] == tool and q["expires"] > now and not q["settled"]:
-                    return dict(q)
+            if self.state is not None:
+                existing = self.state.quote_open(caller, tool, now)
+                if existing is not None:
+                    return existing
+            else:
+                for q in self._quotes.values():
+                    if q["caller"] == caller and q["tool"] == tool and q["expires"] > now and not q["settled"]:
+                        return dict(q)
             quote_id = "q_" + secrets.token_hex(12)
             expires = now + QUOTE_TTL_SECONDS
             amount = f"{price:.6f}"
@@ -226,14 +262,33 @@ class Pricing:
                 "sig": self._quote_sig(quote_id, caller, tool, amount, expires),
                 "settled": False,
             }
-            self._quotes[quote_id] = q
-            # drop expired quotes so the table stays bounded
-            for old in [k for k, v in self._quotes.items() if v["expires"] <= now]:
-                del self._quotes[old]
+            if self.state is not None:
+                self.state.quote_put(q)
+                self.state.quotes_drop_expired(now)
+            else:
+                self._quotes[quote_id] = q
+                # drop expired quotes so the table stays bounded
+                for old in [k for k, v in self._quotes.items() if v["expires"] <= now]:
+                    del self._quotes[old]
             return dict(q)
 
     def payment_requirement(self, q: dict[str, Any]) -> dict[str, Any]:
         available = self.settlement_available()
+        requirement = self._requirement_base(q, available)
+        if self.prepaid is not None:
+            requirement.update({
+                "accepted_methods": [self.prepaid.name],
+                "reason": None,
+                "detail": (
+                    "Buy prepaid credit with POST /v1/billing/checkout, then retry this call with "
+                    "X-Payment-Quote set to quote_id and X-Payment: credit."
+                ),
+                "checkout": {"method": "POST", "path": "/v1/billing/checkout", "packs_usd": list(self.prepaid.packs)},
+                "credit_balance_usd": round(self.state.credit_balance(q["caller"]) / 1_000_000, 6),
+            })
+        return requirement
+
+    def _requirement_base(self, q: dict[str, Any], available: bool) -> dict[str, Any]:
         return {
             "quote_id": q["quote_id"],
             "tool": q["tool"],
@@ -242,7 +297,7 @@ class Pricing:
             "currency": "USD",
             "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(q["expires"])),
             "settlement_available": available,
-            "accepted_methods": [self.verifier.name] if available else [],
+            "accepted_methods": [self.verifier.name] if self.verifier is not None else [],
             "pay_to": None,
             "reason": None if available else "no_settlement_configured",
             "detail": (
@@ -252,6 +307,54 @@ class Pricing:
             ),
         }
 
+    def settle_from_credit(self, caller: str, tool: str, quote_id: str | None) -> dict[str, Any] | None:
+        """Pay an open quote from the caller's prepaid credit."""
+        if self.prepaid is None or self.state is None:
+            return None
+        with self._lock:
+            if quote_id:
+                q = self.state.quote_get(quote_id)
+            else:
+                q = self.state.quote_open(caller, tool, time.time())
+            if q is None or q["caller"] != caller or q["tool"] != tool or q["settled"]:
+                return None
+            if q["expires"] <= time.time():
+                return None
+            price_micros = int(round(q["amount_usd"] * 1_000_000))
+            if price_micros <= 0:
+                return None
+            if not self.state.credit_spend(caller, q["quote_id"], price_micros, time.time()):
+                return None
+            self.state.quote_mark_settled(q["quote_id"])
+            return {
+                "settlement_ref": "credit:" + q["quote_id"],
+                "collected_usd": q["amount_usd"],
+                "quote_id": q["quote_id"],
+                "credit_balance_usd": round(self.state.credit_balance(caller) / 1_000_000, 6),
+            }
+
+    def record_topup(self, caller: str, amount_usd: float, checkout_id: str) -> None:
+        with self._lock:
+            self.totals["collected_usd"] = round(self.totals["collected_usd"] + amount_usd, 6)
+            if self.state is not None:
+                self.state.totals_save(self.totals)
+            row = {
+                "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "caller": caller,
+                "transport": "stripe_webhook",
+                "mode": self.mode,
+                "outcome": "credit_topup",
+                "amount_usd": amount_usd,
+                "quoted_usd": 0.0,
+                "collected_usd": amount_usd,
+                "settlement_ref": checkout_id,
+            }
+            if self.ledger_path is not None:
+                self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(row) + "\n")
+
     def settle(self, caller: str, tool: str, quote_id: str | None, proof: str | None) -> dict[str, Any] | None:
         """Try to settle a quote. Returns the settlement record, or None.
 
@@ -260,7 +363,7 @@ class Pricing:
         if self.verifier is None or not proof or not quote_id:
             return None
         with self._lock:
-            q = self._quotes.get(quote_id)
+            q = self.state.quote_get(quote_id) if self.state is not None else self._quotes.get(quote_id)
             if q is None or q["caller"] != caller or q["tool"] != tool or q["settled"]:
                 return None
             if q["expires"] <= time.time():
@@ -273,9 +376,13 @@ class Pricing:
         if collected <= 0:
             return None
         with self._lock:
-            if self._quotes[quote_id]["settled"]:
-                return None
-            self._quotes[quote_id]["settled"] = True
+            if self.state is not None:
+                if not self.state.quote_mark_settled(quote_id):
+                    return None
+            else:
+                if self._quotes[quote_id]["settled"]:
+                    return None
+                self._quotes[quote_id]["settled"] = True
         return {"settlement_ref": str(result["settlement_ref"]), "collected_usd": collected}
 
     # ---------------------------------------------------------- ledger
@@ -308,7 +415,12 @@ class Pricing:
                 self.totals["demo_usd"] = round(self.totals["demo_usd"] + amount_usd, 6)
             elif outcome == "paid_settled":
                 self.totals["paid_settled"] += 1
-            if collected_usd > 0 and outcome == "paid_settled":
+            credit_spend = outcome == "paid_settled" and settlement_ref_is_credit(settlement_ref)
+            spent_from_credit = 0.0
+            if credit_spend:
+                spent_from_credit = collected_usd
+                collected_usd = 0.0  # prepaid credit was counted as collected when the top-up was paid
+            elif collected_usd > 0 and outcome == "paid_settled":
                 self.totals["collected_usd"] = round(self.totals["collected_usd"] + collected_usd, 6)
             else:
                 collected_usd = 0.0
@@ -324,10 +436,13 @@ class Pricing:
                 "amount_usd": amount_usd,
                 "quoted_usd": quoted,
                 "collected_usd": collected_usd,
+                "credit_spent_usd": spent_from_credit,
                 "quote_id": quote_id,
                 "settlement_ref": settlement_ref,
                 "idempotency_key": idempotency_key,
             }
+            if self.state is not None:
+                self.state.totals_save(self.totals)
             if self.ledger_path is not None:
                 self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
                 fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -336,8 +451,13 @@ class Pricing:
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
-            callers = {caller for caller, _ in self._used}
-            return {**self.totals, "distinct_callers": len(callers), "mode": self.mode}
+            callers = self.state.allowance_callers() if self.state is not None else {caller for caller, _ in self._used}
+            return {**self.totals, "distinct_callers": len(callers), "mode": self.mode,
+                    "state_persistent": self.state is not None}
+
+
+def settlement_ref_is_credit(ref: str | None) -> bool:
+    return bool(ref) and str(ref).startswith("credit:")
 
 
 def ledger_from_env() -> Path | None:

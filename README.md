@@ -64,6 +64,30 @@ The same object is sent base64 encoded in the `Payment-Required` response header
 
 The prices are a starting schedule. Nothing is charged today.
 
+## State across restarts
+
+By default the free allowances, payment quotes, idempotency records, rate-limit counters, and usage totals are held in memory and reset when the process restarts. Pass `--state-db` (or set `APPSEC_AGENT_STATE_DB`) to keep them in a SQLite file:
+
+```sh
+python -m appsec_agent_service serve --mode payment \
+  --keys-file ~/.config/appsec-agent-service/keys.json \
+  --ledger ledger.jsonl --state-db state.sqlite3
+```
+
+The file is created with mode 0600 and stores key ids, never API keys. `GET /ready` reports `state_persistent`. Run one process per state file.
+
+## Prepaid settlement with Stripe
+
+Settlement is off unless Stripe is configured. Stripe cannot charge the per-call prices directly, because its minimum charge is USD 0.50. Instead a caller buys prepaid credit and each paid call debits its price from that credit.
+
+To enable it, set `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` from the operator's own Stripe account, and `APPSEC_PUBLIC_URL` to the public HTTPS base URL. Stripe settlement also needs `--state-db` and payment mode. Add a webhook in Stripe for `checkout.session.completed` and `checkout.session.async_payment_succeeded` pointing at `POST /v1/billing/stripe/webhook`. `APPSEC_CREDIT_PACKS_USD` sets the pack sizes (default 5, 10, 25; each at least 0.50).
+
+1. The caller sends `POST /v1/billing/checkout` with `{"amount_usd": 5}` and gets a Stripe Checkout URL.
+2. Stripe sends a signed webhook after payment. The signature is checked, and credit is added once per Checkout Session. Test-mode events add no credit.
+3. After the free allowance, the caller retries the tool call with `X-Payment: credit` and `X-Payment-Quote` set to the quote id. The price is debited once per quote.
+
+The ledger records a `credit_topup` row with `collected_usd` equal to the amount Stripe confirmed. A call paid from credit records `credit_spent_usd` and `collected_usd: 0.0`, so collected money is not counted twice. `GET /v1/billing/balance` returns the caller's credit.
+
 ## Authentication
 
 API keys are optional in `free` and `quote` mode and required in `payment` mode. Issue keys into a file outside the repository:
@@ -101,6 +125,9 @@ To use it from an MCP client, add the server entry in `examples/mcp-config.json`
 | GET | `/ready` | readiness, including mode, whether auth is required, and whether settlement is available |
 | GET | `/v1/tools` | tools, schemas, prices |
 | GET | `/v1/pricing` | price schedule and settlement status |
+| GET | `/v1/billing/balance` | caller's prepaid credit; needs an API key |
+| POST | `/v1/billing/checkout` | start a Stripe Checkout for prepaid credit; needs an API key |
+| POST | `/v1/billing/stripe/webhook` | Stripe webhook, verified by signature |
 | GET | `/v1/stats` | usage counters; admin key when authentication is on, otherwise local only and hidden behind a proxy |
 | GET | `/openapi.json` | OpenAPI description, including authentication and the 402 response |
 | POST | `/v1/tools/{tool}` | call a tool; `Authorization: Bearer <key>`, optional `Idempotency-Key`, `X-Payment-Quote`, `X-Payment` |
@@ -120,7 +147,7 @@ Every response carries `X-Request-Id`. A caller may supply one of 8 to 64 letter
 | 422 | `Idempotency-Key` reused with a different request |
 | 429 | rate limit exceeded, with `Retry-After` |
 
-Retrying a `POST` with the same `Idempotency-Key` and body returns the stored response, including a stored 402, and does not count the call again. Idempotency records are held in memory for 24 hours.
+Retrying a `POST` with the same `Idempotency-Key` and body returns the stored response, including a stored 402, and does not count the call again. Idempotency records are kept for 24 hours, in memory or in the state database.
 
 ## Tests
 
@@ -133,7 +160,7 @@ python -m pytest -q
 
 The baseline scanner covers the weakness classes in the bundled 16-case corpus. No finding does not mean a change is safe. On those 16 diffs, sent as diffs only, the service flagged 10 of 10 vulnerable cases with the expected CWE and 0 of 6 hardened controls.
 
-Without `--keys-file`, the HTTP server has no authentication. Keep it on 127.0.0.1 in that case. The standard library HTTP server does not terminate TLS; put it behind a TLS terminator or tunnel for any public address. Rate limiting, idempotency, and free allowances are held in memory by one process, so they reset on restart and are not shared across replicas. The ledger is append only and is the durable record.
+Without `--keys-file`, the HTTP server has no authentication. Keep it on 127.0.0.1 in that case. The standard library HTTP server does not terminate TLS; put it behind a TLS terminator or tunnel for any public address. Without `--state-db`, rate limiting, idempotency, quotes, and free allowances are held in memory by one process and reset on restart. With `--state-db` they survive a restart of that process. The ledger is append only and is the durable record of calls.
 
 ## Licence
 
