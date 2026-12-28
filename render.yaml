@@ -1,0 +1,16 @@
+# Render Blueprint. The free instance sleeps after 15 minutes idle and its
+# disk is ephemeral, so set APPSEC_STATE_SNAPSHOT_DIR only if a persistent
+# volume is attached (paid), or point state at external storage.
+services:
+  - type: web
+    name: appsec-agent-service
+    runtime: python
+    plan: free
+    buildCommand: pip install .
+    startCommand: python -m appsec_agent_service.hosted
+    healthCheckPath: /health
+    envVars:
+      - key: APPSEC_AGENT_KEYS_JSON
+        sync: false
+      - key: PYTHON_VERSION
+        value: "3.12.7"

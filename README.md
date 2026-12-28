@@ -149,6 +149,10 @@ Every response carries `X-Request-Id`. A caller may supply one of 8 to 64 letter
 
 Retrying a `POST` with the same `Idempotency-Key` and body returns the stored response, including a stored 402, and does not count the call again. Idempotency records are kept for 24 hours, in memory or in the state database.
 
+## Hosting
+
+`python -m appsec_agent_service.hosted` runs payment mode on `0.0.0.0` and the port in `PORT`, with configuration from environment variables. `deploy/README.md` describes a Hugging Face Gradio Space, a container image, Render, and a WSGI adapter, and how to keep the SQLite state on a mounted storage bucket when the host disk is ephemeral.
+
 ## Tests
 
 ```sh

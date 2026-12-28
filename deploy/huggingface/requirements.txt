@@ -1,0 +1,2 @@
+gradio==5.49.0
+appsec-agent-service @ git+https://github.com/jaymarichua/appsec-agent-service@main
