@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "appsec-agent-service"
+version = "0.1.0"
+description = "Local agent-facing HTTP and MCP service around claude-appsec-eval and pysecbot, with a negligible demo price schedule."
+readme = "README.md"
+authors = [{ name = "Jaymari Chua" }]
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+  "pyyaml>=6.0",
+  "claude-appsec-eval @ git+https://github.com/jaymarichua/claude-appsec-eval@b4d7859a46e4f96117d00dafbaa85d4f251c6e0a",
+  "pysecbot @ git+https://github.com/jaymarichua/pysecbot@d2800459086292ba406fc14db0dde1bad2559e51",
+]
+
+[project.scripts]
+appsec-agent-service = "appsec_agent_service.server:main"
+
+[tool.setuptools.packages.find]
+include = ["appsec_agent_service*"]
+
+[tool.setuptools.package-data]
+appsec_agent_service = ["corpus_cases/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

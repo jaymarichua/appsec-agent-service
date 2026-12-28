@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "appsec-agent-service": {
+      "command": "python",
+      "args": ["-m", "appsec_agent_service", "mcp"]
+    }
+  }
+}
