@@ -12,7 +12,13 @@ import urllib.error
 import urllib.request
 import time
 
-INTERNAL_PORT = 7861
+# ZeroGPU requires this import before Gradio, and at least one @spaces.GPU function.
+try:
+    import spaces
+except ImportError:  # Local runs do not have the Spaces runtime package.
+    spaces = None
+
+INTERNAL_PORT = 18765
 os.environ["APPSEC_LISTEN_PORT"] = str(INTERNAL_PORT)
 os.environ.setdefault("APPSEC_AGENT_STATE_DB", "/tmp/appsec-agent-service/state.sqlite3")
 # Set APPSEC_STATE_SNAPSHOT_DIR in the Space variables to the mount path of a
@@ -65,15 +71,53 @@ async def forward(request: Request, call_next):
     return Response(payload, status_code=status, headers=out)
 
 
+def _gpu_probe() -> str:
+    return "ok"
+
+
+if spaces is not None:
+    _gpu_probe = spaces.GPU(duration=1)(_gpu_probe)
+
+
 with gr.Blocks(title="appsec-agent-service") as demo:
     gr.Markdown(
         "appsec-agent-service HTTP API. See [the repository](https://github.com/jaymarichua/appsec-agent-service) "
         "for endpoints. Tool calls need an API key."
     )
+    probe = gr.Button("Check runtime", visible=False)
+    probe_out = gr.Textbox(visible=False)
+    probe.click(fn=_gpu_probe, inputs=None, outputs=probe_out)
 
 app = gr.mount_gradio_app(api, demo, path="/gradio")
+
+def _zerogpu_startup_report() -> None:
+    """Mounted Gradio apps never call launch(), so ZeroGPU never sees the GPU function."""
+    if os.environ.get("SPACES_ZERO_GPU") not in ("true", "1", "True"):
+        return
+    if spaces is None:
+        return
+    from spaces.zero import client, decorator
+
+    if not decorator.decorated_cache:
+        return
+    for attempt in range(10):
+        try:
+            client.startup_report()
+            print("ZeroGPU startup report sent", flush=True)
+            return
+        except Exception as exc:
+            print(f"ZeroGPU startup report failed: {exc!r}", flush=True)
+            if attempt == 9:
+                return
+            time.sleep(2)
+
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "7860")))
+    threading.Thread(target=_zerogpu_startup_report, daemon=True).start()
+
+    # Spaces sets PORT to 7862, which its own runtime already holds.
+    # The public Gradio port is GRADIO_SERVER_PORT, default 7860.
+    port = int(os.environ.get("GRADIO_SERVER_PORT", "7860"))
+    uvicorn.run(app, host="0.0.0.0", port=port)
