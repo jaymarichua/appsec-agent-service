@@ -105,6 +105,7 @@ class Pricing:
         self._spent_receipts: set[str] = set()
         self._quotes: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
+        self._ledger_fh: Any | None = None
         self.totals = {
             "calls": 0,
             "free_calls": 0,
@@ -158,7 +159,7 @@ class Pricing:
             remaining = max(self.free_per_day - used, 0)
             if self.mode == "free" or price <= 0 or remaining > 0:
                 if self.mode != "free" and price > 0:
-                    self._set_used(caller, key[1], used + 1)
+                    self._add_used(caller, key[1], 1)
                     remaining -= 1
                 elif self.mode == "free":
                     self._used[key] = used + 1
@@ -170,11 +171,11 @@ class Pricing:
             return self.state.allowance_used(caller, day)
         return self._used.get((caller, day), 0)
 
-    def _set_used(self, caller: str, day: str, used: int) -> None:
+    def _add_used(self, caller: str, day: str, delta: int) -> None:
         if self.state is not None:
-            self.state.allowance_set(caller, day, used)
+            self.state.allowance_add(caller, day, delta)
         else:
-            self._used[(caller, day)] = used
+            self._used[(caller, day)] = max(self._used.get((caller, day), 0) + delta, 0)
 
     def release_free(self, caller: str, tool: str) -> None:
         if self.mode == "free" or self.price_of(tool) <= 0:
@@ -183,7 +184,7 @@ class Pricing:
             day = self._day()
             used = self._used_count(caller, day)
             if used > 0:
-                self._set_used(caller, day, used - 1)
+                self._add_used(caller, day, -1)
 
     def free_remaining(self, caller: str) -> int:
         with self._lock:
@@ -263,8 +264,7 @@ class Pricing:
                 "settled": False,
             }
             if self.state is not None:
-                self.state.quote_put(q)
-                self.state.quotes_drop_expired(now)
+                self.state.quote_issue(q, now)
             else:
                 self._quotes[quote_id] = q
                 # drop expired quotes so the table stays bounded
@@ -349,11 +349,7 @@ class Pricing:
                 "collected_usd": amount_usd,
                 "settlement_ref": checkout_id,
             }
-            if self.ledger_path is not None:
-                self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row) + "\n")
+            self._append_ledger(row)
 
     def settle(self, caller: str, tool: str, quote_id: str | None, proof: str | None) -> dict[str, Any] | None:
         """Try to settle a quote. Returns the settlement record, or None.
@@ -443,11 +439,23 @@ class Pricing:
             }
             if self.state is not None:
                 self.state.totals_save(self.totals)
-            if self.ledger_path is not None:
-                self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row) + "\n")
+            self._append_ledger(row)
+
+    def _append_ledger(self, row: dict[str, Any]) -> None:
+        if self.ledger_path is None:
+            return
+        if self._ledger_fh is None:
+            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            self._ledger_fh = os.fdopen(fd, "a", encoding="utf-8")
+        self._ledger_fh.write(json.dumps(row) + "\n")
+        self._ledger_fh.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._ledger_fh is not None:
+                self._ledger_fh.close()
+                self._ledger_fh = None
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

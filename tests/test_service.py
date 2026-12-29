@@ -7,8 +7,9 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+from claude_appsec_eval.corpus import load_corpus
 
-from appsec_agent_service.core import ToolError, call_tool
+from appsec_agent_service.core import ToolError, call_tool, corpus_path
 from appsec_agent_service.pricing import Pricing
 from appsec_agent_service.server import handle_mcp, serve_http
 
@@ -210,8 +211,6 @@ def test_mcp_unknown_method():
 
 def test_corpus_diffs_through_service_match_baseline():
     """Every labelled corpus diff, sent as a diff only, gets the baseline's verdict."""
-    from claude_appsec_eval.corpus import load_corpus
-    from appsec_agent_service.core import corpus_path
 
     hits = flagged_controls = 0
     for case in load_corpus(corpus_path()):

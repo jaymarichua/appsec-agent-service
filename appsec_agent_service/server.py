@@ -19,6 +19,7 @@ MCP: newline-delimited JSON-RPC 2.0 on stdin/stdout (initialize, tools/list, too
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ from appsec_agent_service.auth import KeyStore, Principal, bearer_token, issue_k
 from appsec_agent_service.core import SERVICE_NAME, TOOLS, ToolError, call_tool
 from appsec_agent_service.pricing import MODES, Pricing, ledger_from_env
 from appsec_agent_service.state import StateStore
+from appsec_agent_service.stripe_prepaid import StripeError, StripePrepaid, usd
 
 MAX_BODY = 1_000_000
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
@@ -96,15 +98,13 @@ class RateLimiter:
         now = time.time()
         with self._lock:
             if self.state is not None:
-                hits = self.state.rate_hits(identity, now - self.window)
-                if len(hits) >= self.limit:
-                    retry = max(1, int(self.window - (now - hits[0])) + 1)
-                    return False, 0, retry
-                self.state.rate_add(identity, now)
-                if now - self._last_prune > self.window:
-                    self.state.rate_prune(now - self.window)
+                prune = now - self._last_prune > self.window
+                allowed, remaining, retry = self.state.rate_check(
+                    identity, now, self.window, self.limit, prune
+                )
+                if prune and allowed:
                     self._last_prune = now
-                return True, self.limit - len(hits) - 1, 0
+                return allowed, remaining, retry
             window = self._hits.setdefault(identity, deque())
             while window and now - window[0] >= self.window:
                 window.popleft()
@@ -158,8 +158,10 @@ class IdempotencyStore:
     def begin(self, caller: str, key: str, fingerprint: str) -> None:
         with self._lock:
             if self.state is not None:
-                self.state.idem_begin(caller, key, fingerprint, time.time())
-                self.state.idem_prune(time.time() - IDEMPOTENCY_TTL_SECONDS, MAX_IDEMPOTENCY_ENTRIES)
+                now = time.time()
+                self.state.idem_start(
+                    caller, key, fingerprint, now, now - IDEMPOTENCY_TTL_SECONDS, MAX_IDEMPOTENCY_ENTRIES
+                )
                 return
             self._items[(caller, key)] = {"ts": time.time(), "fingerprint": fingerprint, "response": None}
             if len(self._items) > MAX_IDEMPOTENCY_ENTRIES:
@@ -508,18 +510,22 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
                 return {}
             return {"RateLimit-Limit": str(config.limiter.limit), "RateLimit-Remaining": str(remaining)}
 
-        def _body(self) -> Any:
+        def _content_length(self, *, reject_negative: bool) -> int:
             if self.headers.get("Transfer-Encoding"):
                 raise ApiError(411, "Content-Length is required", "length_required")
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError as exc:
                 raise ApiError(400, "invalid Content-Length") from exc
-            if length < 0:
+            if reject_negative and length < 0:
                 raise ApiError(400, "invalid Content-Length")
             if length > MAX_BODY:
                 self.close_connection = True
                 raise ApiError(413, "request body too large (limit 1 MB)")
+            return length
+
+        def _body(self) -> Any:
+            length = self._content_length(reject_negative=True)
             ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             if length and ctype and ctype != "application/json":
                 raise ApiError(415, "Content-Type must be application/json")
@@ -530,19 +536,10 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
                 raise ApiError(400, f"invalid JSON: {getattr(exc, 'msg', 'decode error')}") from exc
 
         def _raw_body(self) -> bytes:
-            if self.headers.get("Transfer-Encoding"):
-                raise ApiError(411, "Content-Length is required", "length_required")
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError as exc:
-                raise ApiError(400, "invalid Content-Length") from exc
-            if length > MAX_BODY:
-                self.close_connection = True
-                raise ApiError(413, "request body too large (limit 1 MB)")
+            length = self._content_length(reject_negative=False)
             return self.rfile.read(length) if length > 0 else b""
 
         def _stripe_webhook(self) -> None:
-            from appsec_agent_service.stripe_prepaid import StripeError, usd
             prepaid = pricing.prepaid
             if prepaid is None:
                 raise ApiError(404, "not found")
@@ -598,7 +595,6 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
                 })
                 return
             if path == "/v1/billing/balance":
-                from appsec_agent_service.stripe_prepaid import usd
                 principal = self._principal()
                 self._require(principal)
                 if principal is None:
@@ -659,7 +655,6 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
                     raise ApiError(401, "API key required")
                 if pricing.prepaid is None:
                     raise ApiError(503, "settlement is not configured; no payment can be taken", "settlement_unavailable")
-                from appsec_agent_service.stripe_prepaid import StripeError
                 try:
                     pack = float(body.get("amount_usd")) if isinstance(body, dict) else float("nan")
                 except (TypeError, ValueError) as exc:
@@ -721,7 +716,6 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
         def _send_tool(self, status: int, payload: dict[str, Any], headers: dict[str, str]) -> None:
             headers = dict(headers)
             if status == 402 and isinstance(payload.get("payment_required"), dict):
-                import base64
                 headers["Payment-Required"] = base64.b64encode(
                     json.dumps(payload["payment_required"], separators=(",", ":")).encode()
                 ).decode()
@@ -748,9 +742,12 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
         def do_POST(self) -> None:  # noqa: N802
             self._run(self._dispatch_post)
 
+        def _method_not_allowed(self) -> None:
+            raise ApiError(405, "method not allowed")
+
         def do_PUT(self) -> None:  # noqa: N802
             self.close_connection = True
-            self._run(lambda: (_ for _ in ()).throw(ApiError(405, "method not allowed")))
+            self._run(self._method_not_allowed)
 
         do_DELETE = do_PUT
         do_PATCH = do_PUT
@@ -864,7 +861,6 @@ def main(argv: list[str] | None = None) -> int:
         kwargs: dict[str, Any] = {"mode": args.mode, "ledger_path": args.ledger or ledger_from_env()}
         if args.free_per_day is not None:
             kwargs["free_per_day"] = args.free_per_day
-        from appsec_agent_service.stripe_prepaid import StripePrepaid
         state_path = args.state_db or (Path(os.environ["APPSEC_AGENT_STATE_DB"]) if os.environ.get("APPSEC_AGENT_STATE_DB") else None)
         keys_path = args.keys_file or (Path(os.environ["APPSEC_AGENT_KEYS_FILE"]) if os.environ.get("APPSEC_AGENT_KEYS_FILE") else None)
         try:

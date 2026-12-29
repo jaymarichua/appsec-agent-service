@@ -8,11 +8,11 @@ from those two packages. No network calls and no model API calls.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import threading
 import time
 import uuid
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from claude_appsec_eval.backends.baseline import BaselineReviewer
@@ -23,7 +23,6 @@ from pysecbot.memory.session import Session
 from pysecbot.runtime import turn
 
 SERVICE_NAME = "appsec-agent-service"
-SERVICE_VERSION = "0.3.0"
 MAX_DIFF_CHARS = 200_000
 MAX_TEXT_CHARS = 20_000
 SESSION_TTL_SECONDS = 3600
@@ -94,6 +93,36 @@ def infer_language(paths: Iterable[str]) -> str:
 _reviewer = BaselineReviewer()
 _sessions: dict[str, tuple[float, Session]] = {}
 _sessions_lock = threading.Lock()
+_corpus_lock = threading.Lock()
+_corpus_cache: tuple[str, float, list[Any]] | None = None
+
+
+def _corpus_stamp(path: Path) -> float:
+    try:
+        stamp = path.stat().st_mtime
+    except OSError:
+        return 0.0
+    if path.is_dir():
+        for child in path.iterdir():
+            try:
+                stamp = max(stamp, child.stat().st_mtime)
+            except OSError:
+                continue
+    return stamp
+
+
+def load_cases() -> list[Any]:
+    """Load the corpus once and reuse it until the files on disk change."""
+    global _corpus_cache
+    path = corpus_path()
+    stamp = _corpus_stamp(path)
+    key = str(path)
+    with _corpus_lock:
+        if _corpus_cache is not None and _corpus_cache[0] == key and _corpus_cache[1] == stamp:
+            return _corpus_cache[2]
+        cases = load_corpus(path)
+        _corpus_cache = (key, stamp, cases)
+        return cases
 
 
 class ToolError(Exception):
@@ -206,7 +235,7 @@ def map_cwe_tool(args: dict[str, Any]) -> dict[str, Any]:
 
 def list_corpus_cases(args: dict[str, Any]) -> dict[str, Any]:
     """List corpus case ids. Labels are not returned."""
-    cases = load_corpus(corpus_path())
+    cases = load_cases()
     return {
         "cases": [
             {"id": c.id, "language": c.language, "title": c.title} for c in cases
@@ -218,7 +247,7 @@ def list_corpus_cases(args: dict[str, Any]) -> dict[str, Any]:
 def corpus_case(args: dict[str, Any]) -> dict[str, Any]:
     """Return one corpus case's diff and files, without its label."""
     case_id = _require_str(args, "case_id", 100)
-    for c in load_corpus(corpus_path()):
+    for c in load_cases():
         if c.id == case_id:
             return {
                 "id": c.id,

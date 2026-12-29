@@ -10,7 +10,6 @@ identifies the caller for quotas and the ledger.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -22,6 +21,7 @@ from typing import Any
 
 KEY_PREFIX = "aas_"
 KEY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
 ROLES = ("caller", "admin")
 
 
@@ -54,6 +54,8 @@ class KeyStore:
             raise ValueError(f"{self.path}: expected an object with a 'keys' list")
         by_hash: dict[str, Principal] = {}
         for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError(f"{self.path}: each key must be an object")
             key_id = entry.get("id")
             role = entry.get("role", "caller")
             digest = str(entry.get("sha256", "")).lower()
@@ -61,7 +63,7 @@ class KeyStore:
                 raise ValueError(f"{self.path}: invalid key id")
             if role not in ROLES:
                 raise ValueError(f"{self.path}: role must be one of {ROLES}")
-            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            if not SHA256_RE.fullmatch(digest):
                 raise ValueError(f"{self.path}: sha256 must be 64 hex characters")
             if entry.get("revoked"):
                 continue
@@ -87,11 +89,7 @@ class KeyStore:
         self._maybe_reload()
         digest = hash_key(presented)
         with self._lock:
-            found = None
-            for known, principal in self._by_hash.items():
-                if hmac.compare_digest(known, digest):
-                    found = principal
-            return found
+            return self._by_hash.get(digest)
 
     def active_keys(self) -> int:
         self._maybe_reload()
@@ -108,6 +106,17 @@ def bearer_token(header: str | None) -> str | None:
     return token.strip()
 
 
+def _write_key_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+    os.chmod(path, 0o600)
+
+
 def issue_key(path: Path, key_id: str, role: str = "caller") -> str:
     """Add a key to the key file and return the plaintext key once."""
     if not KEY_ID_RE.match(key_id):
@@ -122,14 +131,7 @@ def issue_key(path: Path, key_id: str, role: str = "caller") -> str:
         raise ValueError(f"key id {key_id!r} already exists; revoke it first")
     key = KEY_PREFIX + secrets.token_urlsafe(32)
     data.setdefault("keys", []).append({"id": key_id, "role": role, "sha256": hash_key(key)})
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
-    os.chmod(path, 0o600)
+    _write_key_file(path, data)
     return key
 
 
@@ -142,8 +144,5 @@ def revoke_key(path: Path, key_id: str) -> bool:
             entry["revoked"] = True
             changed = True
     if changed:
-        fd = os.open(path, os.O_WRONLY | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-            fh.write("\n")
+        _write_key_file(path, data)
     return changed

@@ -19,6 +19,7 @@ The server binds 0.0.0.0 in payment mode, which always requires an API key.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -155,7 +156,6 @@ def main() -> int:
             sys.stderr.write("snapshot saved on shutdown\n")
             os._exit(0)
 
-        import atexit
         atexit.register(snapper.snapshot_now)
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGTERM, on_term)

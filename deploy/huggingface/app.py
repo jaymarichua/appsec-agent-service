@@ -5,18 +5,23 @@ payment-mode API on a loopback port and forwards every request except the
 Gradio page itself to it, so the Space URL is the API base URL.
 """
 
+from __future__ import annotations
+
 import asyncio
 import os
 import threading
+import time
 import urllib.error
 import urllib.request
-import time
+from typing import Any
 
 # ZeroGPU requires this import before Gradio, and at least one @spaces.GPU function.
 try:
     import spaces
 except ImportError:  # Local runs do not have the Spaces runtime package.
     spaces = None
+
+import uvicorn
 
 INTERNAL_PORT = 18765
 os.environ["APPSEC_LISTEN_PORT"] = str(INTERNAL_PORT)
@@ -37,8 +42,17 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host"
 api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
 
+def public_port() -> int:
+    """Port the outer Gradio/uvicorn process binds.
+
+    Hugging Face sets PORT to 7862, which the Space runtime already holds.
+    The public port is GRADIO_SERVER_PORT, default 7860.
+    """
+    return int(os.environ.get("GRADIO_SERVER_PORT", "7860"))
+
+
 @api.middleware("http")
-async def forward(request: Request, call_next):
+async def forward(request: Request, call_next: Any) -> Response:
     path = request.url.path
     if path.startswith(GRADIO_PATHS):
         return await call_next(request)
@@ -113,11 +127,6 @@ def _zerogpu_startup_report() -> None:
 
 
 if __name__ == "__main__":
-    import uvicorn
-
     threading.Thread(target=_zerogpu_startup_report, daemon=True).start()
 
-    # Spaces sets PORT to 7862, which its own runtime already holds.
-    # The public Gradio port is GRADIO_SERVER_PORT, default 7860.
-    port = int(os.environ.get("GRADIO_SERVER_PORT", "7860"))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    uvicorn.run(app, host="0.0.0.0", port=public_port())

@@ -160,6 +160,16 @@ pip install pytest
 python -m pytest -q
 ```
 
+The Space wrapper test needs Gradio 5.49.0. Without it, that test is skipped.
+
+## Benchmark
+
+```sh
+python benchmarks/bench_http.py
+```
+
+This starts the payment-mode service with a state database and reports cold start time plus requests per second and p50/p95 latency for an authenticated `review_diff`, the 401 path, and the 402 path.
+
 ## Limits
 
 The baseline scanner covers the weakness classes in the bundled 16-case corpus. No finding does not mean a change is safe. On those 16 diffs, sent as diffs only, the service flagged 10 of 10 vulnerable cases with the expected CWE and 0 of 6 hardened controls.
