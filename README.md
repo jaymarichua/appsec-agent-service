@@ -160,6 +160,8 @@ pip install pytest
 python -m pytest -q
 ```
 
+`python benchmarks/http_bench.py` measures cold start and the 200, 401, and 402 paths.
+
 ## Limits
 
 The baseline scanner covers the weakness classes in the bundled 16-case corpus. No finding does not mean a change is safe. On those 16 diffs, sent as diffs only, the service flagged 10 of 10 vulnerable cases with the expected CWE and 0 of 6 hardened controls.

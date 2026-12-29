@@ -5,6 +5,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import pytest
+
 from appsec_agent_service.auth import KeyStore, issue_key, revoke_key
 from appsec_agent_service.pricing import Pricing
 from appsec_agent_service.server import ServiceConfig, serve_http
@@ -266,7 +268,6 @@ def test_openapi_describes_auth_and_payment(tmp_path):
 
 
 def test_payment_mode_refuses_to_start_without_keys():
-    import pytest
     with pytest.raises(ValueError):
         ServiceConfig(Pricing(mode="payment"))
 

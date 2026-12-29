@@ -8,11 +8,11 @@ from those two packages. No network calls and no model API calls.
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import threading
 import time
 import uuid
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from claude_appsec_eval.backends.baseline import BaselineReviewer
@@ -94,6 +94,18 @@ def infer_language(paths: Iterable[str]) -> str:
 _reviewer = BaselineReviewer()
 _sessions: dict[str, tuple[float, Session]] = {}
 _sessions_lock = threading.Lock()
+_corpus_lock = threading.Lock()
+_corpus_cache: tuple[Path, list[BenchmarkCase]] | None = None
+
+
+def _corpus() -> list[BenchmarkCase]:
+    """Load the corpus once per process and path."""
+    global _corpus_cache
+    path = corpus_path()
+    with _corpus_lock:
+        if _corpus_cache is None or _corpus_cache[0] != path:
+            _corpus_cache = (path, load_corpus(path))
+        return _corpus_cache[1]
 
 
 class ToolError(Exception):
@@ -206,7 +218,7 @@ def map_cwe_tool(args: dict[str, Any]) -> dict[str, Any]:
 
 def list_corpus_cases(args: dict[str, Any]) -> dict[str, Any]:
     """List corpus case ids. Labels are not returned."""
-    cases = load_corpus(corpus_path())
+    cases = _corpus()
     return {
         "cases": [
             {"id": c.id, "language": c.language, "title": c.title} for c in cases
@@ -218,7 +230,7 @@ def list_corpus_cases(args: dict[str, Any]) -> dict[str, Any]:
 def corpus_case(args: dict[str, Any]) -> dict[str, Any]:
     """Return one corpus case's diff and files, without its label."""
     case_id = _require_str(args, "case_id", 100)
-    for c in load_corpus(corpus_path()):
+    for c in _corpus():
         if c.id == case_id:
             return {
                 "id": c.id,

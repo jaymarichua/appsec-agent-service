@@ -15,6 +15,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - run: pip install . pytest
+      - run: pip install . pytest gradio==5.49.0
       # Run from outside the checkout so the tests cannot rely on repository files by relative path.
       - run: cd "$RUNNER_TEMP" && python -m pytest -q "$GITHUB_WORKSPACE/tests"

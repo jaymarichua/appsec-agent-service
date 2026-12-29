@@ -19,6 +19,8 @@ MCP: newline-delimited JSON-RPC 2.0 on stdin/stdout (initialize, tools/list, too
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
 import hashlib
 import json
 import os
@@ -28,6 +30,8 @@ import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -38,6 +42,7 @@ from appsec_agent_service.auth import KeyStore, Principal, bearer_token, issue_k
 from appsec_agent_service.core import SERVICE_NAME, TOOLS, ToolError, call_tool
 from appsec_agent_service.pricing import MODES, Pricing, ledger_from_env
 from appsec_agent_service.state import StateStore
+from appsec_agent_service.stripe_prepaid import StripeError, StripePrepaid, usd
 
 MAX_BODY = 1_000_000
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
@@ -94,17 +99,9 @@ class RateLimiter:
         if self.limit <= 0:
             return True, -1, 0
         now = time.time()
+        if self.state is not None:
+            return self.state.rate_check(identity, now, self.window, self.limit)
         with self._lock:
-            if self.state is not None:
-                hits = self.state.rate_hits(identity, now - self.window)
-                if len(hits) >= self.limit:
-                    retry = max(1, int(self.window - (now - hits[0])) + 1)
-                    return False, 0, retry
-                self.state.rate_add(identity, now)
-                if now - self._last_prune > self.window:
-                    self.state.rate_prune(now - self.window)
-                    self._last_prune = now
-                return True, self.limit - len(hits) - 1, 0
             window = self._hits.setdefault(identity, deque())
             while window and now - window[0] >= self.window:
                 window.popleft()
@@ -134,20 +131,27 @@ class IdempotencyStore:
 
     def lookup(self, caller: str, key: str, fingerprint: str) -> tuple[int, dict[str, Any]] | None:
         now = time.time()
+        if self.state is not None:
+            return self._lookup_locked(caller, key, fingerprint, now)
         with self._lock:
-            item = self._get(caller, key)
-            if item is None:
-                return None
-            if now - item["ts"] > IDEMPOTENCY_TTL_SECONDS:
-                self._delete(caller, key)
-                return None
-            if item["fingerprint"] != fingerprint:
-                raise ApiError(422, "Idempotency-Key was already used with a different request")
-            if item["response"] is None:
-                raise ApiError(409, "a request with this Idempotency-Key is still in progress",
-                               headers={"Retry-After": "1"})
-            status, payload = item["response"]
-            return status, json.loads(json.dumps(payload))
+            return self._lookup_locked(caller, key, fingerprint, now)
+
+    def _lookup_locked(
+        self, caller: str, key: str, fingerprint: str, now: float
+    ) -> tuple[int, dict[str, Any]] | None:
+        item = self._get(caller, key)
+        if item is None:
+            return None
+        if now - item["ts"] > IDEMPOTENCY_TTL_SECONDS:
+            self._delete(caller, key)
+            return None
+        if item["fingerprint"] != fingerprint:
+            raise ApiError(422, "Idempotency-Key was already used with a different request")
+        if item["response"] is None:
+            raise ApiError(409, "a request with this Idempotency-Key is still in progress",
+                           headers={"Retry-After": "1"})
+        status, payload = item["response"]
+        return status, copy.deepcopy(payload)
 
     def _delete(self, caller: str, key: str) -> None:
         if self.state is not None:
@@ -156,11 +160,11 @@ class IdempotencyStore:
             self._items.pop((caller, key), None)
 
     def begin(self, caller: str, key: str, fingerprint: str) -> None:
+        if self.state is not None:
+            self.state.idem_begin(caller, key, fingerprint, time.time())
+            self.state.idem_prune(time.time() - IDEMPOTENCY_TTL_SECONDS, MAX_IDEMPOTENCY_ENTRIES)
+            return
         with self._lock:
-            if self.state is not None:
-                self.state.idem_begin(caller, key, fingerprint, time.time())
-                self.state.idem_prune(time.time() - IDEMPOTENCY_TTL_SECONDS, MAX_IDEMPOTENCY_ENTRIES)
-                return
             self._items[(caller, key)] = {"ts": time.time(), "fingerprint": fingerprint, "response": None}
             if len(self._items) > MAX_IDEMPOTENCY_ENTRIES:
                 oldest = sorted(self._items, key=lambda k: self._items[k]["ts"])[: len(self._items) // 10]
@@ -168,15 +172,19 @@ class IdempotencyStore:
                     del self._items[k]
 
     def finish(self, caller: str, key: str, status: int, payload: dict[str, Any]) -> None:
+        stored = copy.deepcopy(payload)
+        if self.state is not None:
+            self.state.idem_finish(caller, key, status, stored)
+            return
         with self._lock:
-            if self.state is not None:
-                self.state.idem_finish(caller, key, status, json.loads(json.dumps(payload)))
-                return
             item = self._items.get((caller, key))
             if item is not None:
-                item["response"] = (status, json.loads(json.dumps(payload)))
+                item["response"] = (status, stored)
 
     def abandon(self, caller: str, key: str) -> None:
+        if self.state is not None:
+            self._delete(caller, key)
+            return
         with self._lock:
             self._delete(caller, key)
 
@@ -204,6 +212,15 @@ class ServiceConfig:
         self.idempotency = IdempotencyStore(state)
         self.trust_proxy = trust_proxy
         self.started = time.time()
+
+    @contextmanager
+    def state_write(self) -> Iterator[None]:
+        if self.state is not None:
+            with self.state.write():
+                yield
+        else:
+            with nullcontext():
+                yield
 
 
 # ---------------------------------------------------------------- priced calls
@@ -542,7 +559,6 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
             return self.rfile.read(length) if length > 0 else b""
 
         def _stripe_webhook(self) -> None:
-            from appsec_agent_service.stripe_prepaid import StripeError, usd
             prepaid = pricing.prepaid
             if prepaid is None:
                 raise ApiError(404, "not found")
@@ -559,11 +575,12 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
                 # Test-mode payments move no money, so they add no credit.
                 self._send(200, {"received": True, "credited": False, "reason": "test_mode_event"})
                 return
-            added = config.state.credit_add_once(
-                credit["checkout_id"], credit["caller"], credit["amount_micros"], credit["event_id"], time.time()
-            )
-            if added:
-                pricing.record_topup(credit["caller"], usd(credit["amount_micros"]), credit["checkout_id"])
+            with config.state_write():
+                added = config.state.credit_add_once(
+                    credit["checkout_id"], credit["caller"], credit["amount_micros"], credit["event_id"], time.time()
+                )
+                if added:
+                    pricing.record_topup(credit["caller"], usd(credit["amount_micros"]), credit["checkout_id"])
             self._send(200, {"received": True, "credited": added})
 
         def _dispatch_get(self) -> None:
@@ -598,7 +615,6 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
                 })
                 return
             if path == "/v1/billing/balance":
-                from appsec_agent_service.stripe_prepaid import usd
                 principal = self._principal()
                 self._require(principal)
                 if principal is None:
@@ -614,6 +630,9 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
             principal = self._principal()
             self.principal_id = principal.key_id if principal else None
             rl = self._rate_limit("p:" + principal.key_id if principal else "ip:" + self._client_ip())
+            self._dispatch_get_authed(path, principal, rl)
+
+        def _dispatch_get_authed(self, path: str, principal: Principal | None, rl: dict[str, str]) -> None:
             if path == "/v1/tools":
                 if config.require_auth:
                     self._require(principal)
@@ -645,6 +664,8 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
 
         def _dispatch_post(self) -> None:
             path = urlparse(self.path).path
+            # Count the rate-limit hit before body checks, matching the
+            # previous order: a later 400 still counts against the limit.
             principal = self._principal()
             self.principal_id = principal.key_id if principal else None
             rl = self._rate_limit("p:" + principal.key_id if principal else "ip:" + self._client_ip())
@@ -659,7 +680,6 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
                     raise ApiError(401, "API key required")
                 if pricing.prepaid is None:
                     raise ApiError(503, "settlement is not configured; no payment can be taken", "settlement_unavailable")
-                from appsec_agent_service.stripe_prepaid import StripeError
                 try:
                     pack = float(body.get("amount_usd")) if isinstance(body, dict) else float("nan")
                 except (TypeError, ValueError) as exc:
@@ -672,56 +692,56 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
                     raise ApiError(502, str(exc), "payment_provider_error")
                 self._send(200, {**session, "note": "Credit is added only after Stripe confirms payment."}, rl)
                 return
-            if path == "/v1/demo/receipt":
-                if pricing.mode != "quote":
-                    raise ApiError(409, "demo receipts apply only in quote mode")
-                if config.require_auth:
-                    self._require(principal)
-                tool = body.get("tool") if isinstance(body, dict) else None
-                if tool not in TOOLS:
-                    raise ApiError(404, f"unknown tool {tool!r}")
-                self._send(200, pricing.issue_demo_receipt(self._caller(principal), tool), rl)
-                return
-            if not path.startswith("/v1/tools/"):
-                raise ApiError(404, "not found")
-            self._require(principal)
-            if not isinstance(body, dict):
-                raise ApiError(400, "request body must be a JSON object")
-            tool = path[len("/v1/tools/"):]
-            caller = self._caller(principal)
-            idem = self.headers.get("Idempotency-Key")
-            if idem is not None and not IDEMPOTENCY_RE.match(idem):
-                raise ApiError(400, "Idempotency-Key must be 1 to 128 characters of letters, digits, . _ : or -")
-            fingerprint = hashlib.sha256(
-                (tool + "\n" + json.dumps(body, sort_keys=True, separators=(",", ":"))).encode()
-            ).hexdigest()
-            if idem:
-                stored = config.idempotency.lookup(caller, idem, fingerprint)
-                if stored is not None:
-                    status, payload = stored
-                    payload["idempotent_replay"] = True
-                    self._send_tool(status, payload, {**rl, "Idempotent-Replayed": "true"})
+            with config.state_write():
+                if path == "/v1/demo/receipt":
+                    if pricing.mode != "quote":
+                        raise ApiError(409, "demo receipts apply only in quote mode")
+                    if config.require_auth:
+                        self._require(principal)
+                    tool = body.get("tool") if isinstance(body, dict) else None
+                    if tool not in TOOLS:
+                        raise ApiError(404, f"unknown tool {tool!r}")
+                    self._send(200, pricing.issue_demo_receipt(self._caller(principal), tool), rl)
                     return
-                config.idempotency.begin(caller, idem, fingerprint)
-            try:
-                status, payload = run_priced_call(
-                    pricing, caller, tool, body, self.headers.get("X-Demo-Receipt"), "http",
-                    request_id=self.rid, quote_id=self.headers.get("X-Payment-Quote"),
-                    payment_proof=self.headers.get("X-Payment"), idempotency_key=idem,
-                )
-            except Exception:
+                if not path.startswith("/v1/tools/"):
+                    raise ApiError(404, "not found")
+                self._require(principal)
+                if not isinstance(body, dict):
+                    raise ApiError(400, "request body must be a JSON object")
+                tool = path[len("/v1/tools/"):]
+                caller = self._caller(principal)
+                idem = self.headers.get("Idempotency-Key")
+                if idem is not None and not IDEMPOTENCY_RE.match(idem):
+                    raise ApiError(400, "Idempotency-Key must be 1 to 128 characters of letters, digits, . _ : or -")
+                fingerprint = hashlib.sha256(
+                    (tool + "\n" + json.dumps(body, sort_keys=True, separators=(",", ":"))).encode()
+                ).hexdigest()
                 if idem:
-                    config.idempotency.abandon(caller, idem)
-                raise
-            if idem:
-                # Store 402 quotes too, so a retry returns the same quote.
-                config.idempotency.finish(caller, idem, status, payload)
-            self._send_tool(status, payload, rl)
+                    stored = config.idempotency.lookup(caller, idem, fingerprint)
+                    if stored is not None:
+                        status, payload = stored
+                        payload["idempotent_replay"] = True
+                        self._send_tool(status, payload, {**rl, "Idempotent-Replayed": "true"})
+                        return
+                    config.idempotency.begin(caller, idem, fingerprint)
+                try:
+                    status, payload = run_priced_call(
+                        pricing, caller, tool, body, self.headers.get("X-Demo-Receipt"), "http",
+                        request_id=self.rid, quote_id=self.headers.get("X-Payment-Quote"),
+                        payment_proof=self.headers.get("X-Payment"), idempotency_key=idem,
+                    )
+                except Exception:
+                    if idem:
+                        config.idempotency.abandon(caller, idem)
+                    raise
+                if idem:
+                    # Store 402 quotes too, so a retry returns the same quote.
+                    config.idempotency.finish(caller, idem, status, payload)
+                self._send_tool(status, payload, rl)
 
         def _send_tool(self, status: int, payload: dict[str, Any], headers: dict[str, str]) -> None:
             headers = dict(headers)
             if status == 402 and isinstance(payload.get("payment_required"), dict):
-                import base64
                 headers["Payment-Required"] = base64.b64encode(
                     json.dumps(payload["payment_required"], separators=(",", ":")).encode()
                 ).decode()
@@ -748,9 +768,12 @@ def make_handler(config: ServiceConfig | Pricing) -> type[BaseHTTPRequestHandler
         def do_POST(self) -> None:  # noqa: N802
             self._run(self._dispatch_post)
 
+        def _method_not_allowed(self) -> None:
+            raise ApiError(405, "method not allowed")
+
         def do_PUT(self) -> None:  # noqa: N802
             self.close_connection = True
-            self._run(lambda: (_ for _ in ()).throw(ApiError(405, "method not allowed")))
+            self._run(self._method_not_allowed)
 
         do_DELETE = do_PUT
         do_PATCH = do_PUT
@@ -796,9 +819,11 @@ def handle_mcp(pricing: Pricing, message: dict[str, Any], caller: str = "mcp-std
     elif method == "tools/call":
         params = message.get("params") or {}
         tool = params.get("name", "")
-        status, payload = run_priced_call(
-            pricing, caller, tool, params.get("arguments") or {}, None, "mcp"
-        )
+        ctx = pricing.state.write() if pricing.state is not None else nullcontext()
+        with ctx:
+            status, payload = run_priced_call(
+                pricing, caller, tool, params.get("arguments") or {}, None, "mcp"
+            )
         result = {
             "content": [{"type": "text", "text": json.dumps(payload, indent=2)}],
             "isError": status != 200,
@@ -864,7 +889,6 @@ def main(argv: list[str] | None = None) -> int:
         kwargs: dict[str, Any] = {"mode": args.mode, "ledger_path": args.ledger or ledger_from_env()}
         if args.free_per_day is not None:
             kwargs["free_per_day"] = args.free_per_day
-        from appsec_agent_service.stripe_prepaid import StripePrepaid
         state_path = args.state_db or (Path(os.environ["APPSEC_AGENT_STATE_DB"]) if os.environ.get("APPSEC_AGENT_STATE_DB") else None)
         keys_path = args.keys_file or (Path(os.environ["APPSEC_AGENT_KEYS_FILE"]) if os.environ.get("APPSEC_AGENT_KEYS_FILE") else None)
         try:

@@ -1,9 +1,5 @@
 """Prices, free allowances, payment quotes, and the audit ledger.
 
-Nothing here charges anyone. There is no payment processor, wallet, or
-receiving account connected to this service, so no call can settle and every
-ledger row records `collected_usd: 0.0`.
-
 Modes:
   free     every call is free. The unmetered open-source mode.
   quote    each caller gets a daily free allowance of priced calls. After that,
@@ -11,11 +7,11 @@ Modes:
            Demo receipts are signed by this process and settle nothing.
   payment  like quote, but the 402 carries a machine-readable payment
            requirement with a quote id, and demo receipts are refused. A call
-           runs past the allowance only if a configured settlement verifier
-           confirms that money moved. No verifier ships with this package.
+           runs past the allowance only if prepaid credit or a configured
+           settlement verifier confirms that money moved.
 
 The ledger distinguishes what was quoted from what was collected. A quote is
-not revenue.
+not revenue. Without a settlement method, `collected_usd` stays 0.0.
 """
 
 from __future__ import annotations
@@ -27,9 +23,11 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, TextIO
 
 # Prices in US dollars per call. Deliberately negligible to start.
 DEFAULT_PRICES_USD: dict[str, float] = {
@@ -105,6 +103,7 @@ class Pricing:
         self._spent_receipts: set[str] = set()
         self._quotes: dict[str, dict[str, Any]] = {}
         self._lock = threading.RLock()
+        self._ledger_fh: TextIO | None = None
         self.totals = {
             "calls": 0,
             "free_calls": 0,
@@ -119,6 +118,33 @@ class Pricing:
             for k, v in state.totals_load().items():
                 if k in self.totals:
                     self.totals[k] = v if isinstance(self.totals[k], float) else int(v)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Take the state lock before the pricing lock to keep a single order."""
+        if self.state is not None:
+            with self.state.write():
+                with self._lock:
+                    yield
+        else:
+            with self._lock:
+                yield
+
+    def close(self) -> None:
+        with self._lock:
+            if self._ledger_fh is not None:
+                self._ledger_fh.close()
+                self._ledger_fh = None
+
+    def _append_ledger(self, row: dict[str, Any]) -> None:
+        if self.ledger_path is None:
+            return
+        if self._ledger_fh is None:
+            self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            self._ledger_fh = os.fdopen(fd, "a", encoding="utf-8")
+        self._ledger_fh.write(json.dumps(row) + "\n")
+        self._ledger_fh.flush()
 
     def price_of(self, tool: str) -> float:
         return float(self.prices.get(tool, 0.0))
@@ -152,7 +178,7 @@ class Pricing:
         fails, so a rejected request does not use up the allowance.
         """
         price = self.price_of(tool)
-        with self._lock:
+        with self._locked():
             key = (caller, self._day())
             used = self._used_count(caller, key[1])
             remaining = max(self.free_per_day - used, 0)
@@ -179,14 +205,14 @@ class Pricing:
     def release_free(self, caller: str, tool: str) -> None:
         if self.mode == "free" or self.price_of(tool) <= 0:
             return
-        with self._lock:
+        with self._locked():
             day = self._day()
             used = self._used_count(caller, day)
             if used > 0:
                 self._set_used(caller, day, used - 1)
 
     def free_remaining(self, caller: str) -> int:
-        with self._lock:
+        with self._locked():
             used = self._used_count(caller, self._day())
         return max(self.free_per_day - used, 0)
 
@@ -222,7 +248,7 @@ class Pricing:
         want = hmac.new(self._secret, body.encode(), hashlib.sha256).hexdigest()[:32]
         if not hmac.compare_digest(sig, want):
             return False
-        with self._lock:
+        with self._locked():
             if self.state is not None:
                 return self.state.receipt_spend(receipt, time.time())
             if receipt in self._spent_receipts:
@@ -240,7 +266,7 @@ class Pricing:
         """Return the open quote for this caller and tool, or issue one."""
         now = int(time.time())
         price = self.price_of(tool)
-        with self._lock:
+        with self._locked():
             if self.state is not None:
                 existing = self.state.quote_open(caller, tool, now)
                 if existing is not None:
@@ -311,7 +337,7 @@ class Pricing:
         """Pay an open quote from the caller's prepaid credit."""
         if self.prepaid is None or self.state is None:
             return None
-        with self._lock:
+        with self._locked():
             if quote_id:
                 q = self.state.quote_get(quote_id)
             else:
@@ -334,7 +360,7 @@ class Pricing:
             }
 
     def record_topup(self, caller: str, amount_usd: float, checkout_id: str) -> None:
-        with self._lock:
+        with self._locked():
             self.totals["collected_usd"] = round(self.totals["collected_usd"] + amount_usd, 6)
             if self.state is not None:
                 self.state.totals_save(self.totals)
@@ -349,11 +375,7 @@ class Pricing:
                 "collected_usd": amount_usd,
                 "settlement_ref": checkout_id,
             }
-            if self.ledger_path is not None:
-                self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row) + "\n")
+            self._append_ledger(row)
 
     def settle(self, caller: str, tool: str, quote_id: str | None, proof: str | None) -> dict[str, Any] | None:
         """Try to settle a quote. Returns the settlement record, or None.
@@ -362,7 +384,7 @@ class Pricing:
         """
         if self.verifier is None or not proof or not quote_id:
             return None
-        with self._lock:
+        with self._locked():
             q = self.state.quote_get(quote_id) if self.state is not None else self._quotes.get(quote_id)
             if q is None or q["caller"] != caller or q["tool"] != tool or q["settled"]:
                 return None
@@ -375,7 +397,7 @@ class Pricing:
         collected = float(result.get("collected_usd", 0.0))
         if collected <= 0:
             return None
-        with self._lock:
+        with self._locked():
             if self.state is not None:
                 if not self.state.quote_mark_settled(quote_id):
                     return None
@@ -403,7 +425,7 @@ class Pricing:
         status: int | None = None,
     ) -> None:
         quoted = amount_usd if outcome == "quoted_402" else 0.0
-        with self._lock:
+        with self._locked():
             self.totals["calls"] += 1
             if outcome == "free":
                 self.totals["free_calls"] += 1
@@ -443,14 +465,10 @@ class Pricing:
             }
             if self.state is not None:
                 self.state.totals_save(self.totals)
-            if self.ledger_path is not None:
-                self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(self.ledger_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(row) + "\n")
+            self._append_ledger(row)
 
     def stats(self) -> dict[str, Any]:
-        with self._lock:
+        with self._locked():
             callers = self.state.allowance_callers() if self.state is not None else {caller for caller, _ in self._used}
             return {**self.totals, "distinct_callers": len(callers), "mode": self.mode,
                     "state_persistent": self.state is not None}
