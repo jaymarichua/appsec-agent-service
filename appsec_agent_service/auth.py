@@ -10,7 +10,6 @@ identifies the caller for quotas and the ledger.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -87,11 +86,7 @@ class KeyStore:
         self._maybe_reload()
         digest = hash_key(presented)
         with self._lock:
-            found = None
-            for known, principal in self._by_hash.items():
-                if hmac.compare_digest(known, digest):
-                    found = principal
-            return found
+            return self._by_hash.get(digest)
 
     def active_keys(self) -> int:
         self._maybe_reload()

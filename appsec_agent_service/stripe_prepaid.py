@@ -72,7 +72,7 @@ class StripePrepaid:
         self.api_base = api_base.rstrip("/")
 
     @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> "StripePrepaid | None":
+    def from_env(cls, env: dict[str, str] | None = None) -> StripePrepaid | None:
         env = os.environ if env is None else env
         key = env.get("STRIPE_SECRET_KEY", "")
         hook = env.get("STRIPE_WEBHOOK_SECRET", "")
